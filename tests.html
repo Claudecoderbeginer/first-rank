@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Chess app checks</title></head>
+<body style="font:15px/1.5 system-ui;margin:24px">
+<h1>Checks</h1>
+<p id="sum">Running…</p>
+<ul id="out"></ul>
+<script src="engine.js"></script>
+<script src="ai.js"></script>
+<script src="fish.js"></script>
+<script src="courses.js"></script>
+<script src="opening-lines.js"></script>
+<script src="openings.js"></script>
+<script src="puzzles.js"></script>
+<script src="content.js"></script>
+<script>
+const { Game, perft, search, matesIn, keepsMate, uci, sq, MATE, VALUE } = Chess;
+let pass = 0; const failed = [];
+function check(name, ok, detail = '') {
+  if (ok) pass++; else failed.push(name + ' ' + detail);
+  const li = document.createElement('li');
+  li.textContent = (ok ? 'ok: ' : 'FAIL: ') + name + ' ' + detail;
+  li.style.color = ok ? 'inherit' : '#b00020';
+  out.append(li);
+}
+const material = (g, side) => g.board.reduce((s, p) => s + (p ? Math.sign(p) * side * VALUE[Math.abs(p)] : 0), 0);
+
+setTimeout(async () => {
+  // Move counts published for standard test positions: they cover castling, en passant and promotion.
+  [[Chess.START, 4, 197281],
+   ['r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1', 3, 97862],
+   ['8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1', 4, 43238],
+   ['r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1', 3, 9467],
+   ['rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8', 3, 62379],
+  ].forEach(([fen, d, want], i) => { const g = new Game(fen), got = perft(g, d); check('move count ' + (i + 1), got === want && g.fen() === fen, got + ' / ' + want); });
+
+  for (const l of Content.LESSONS) l.steps.forEach((s, i) => {
+    const name = `lesson ${l.id} step ${i + 1}`, g = new Game(s.fen);
+    if (s.type === 'do') {
+      if (Array.isArray(s.goal)) check(name, s.goal.every((u) => g.find(u)));
+      else check(name, g.moves().some((m) => { const san = g.san(m); return s.goal === 'mate' ? san.endsWith('#') : /[+#]$/.test(san); }));
+    } else if (s.type === 'stars') {
+      check(name, s.stars.every((st) => { const m = g.moves().find((x) => x.to === sq(st)); if (!m) return false; g.make(m); g.turn = 1; return true; }));
+    } else if (s.type === 'line') {
+      check(name, s.moves.every((u) => g.play(u)) && s.prompts.length === Math.ceil(s.moves.length / 2), g.log.join(' '));
+    } else check(name, true);
+  });
+
+  for (const p of Content.PUZZLES) {
+    const g = new Game(p.fen), me = g.turn;
+    if (p.mate) {
+      const first = g.moves().filter((m) => { g.make(m); const ok = keepsMate(g, p.mate - 1); g.undo(); return ok; });
+      check('puzzle ' + p.id, first.length > 0 && (p.mate === 1 || !matesIn(g, p.mate - 1)), first.map((m) => g.san(m)).join(', '));
+    } else {
+      const best = search(g, { depth: 5, ms: 6000 }).move, before = material(g, me);
+      const legal = p.line.every((u) => g.play(u));
+      check('puzzle ' + p.id, legal && uci(best) === p.line[0] && material(g, me) - before >= 200, 'best ' + uci(best) + ', gain ' + (material(g, me) - before));
+    }
+  }
+
+  // Fingerprints must match a freshly loaded position after every kind of move.
+  const hg = new Game('r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1');
+  let hashOk = true;
+  (function walk(g, d) { for (const m of g.moves()) { const a = g.h1, b = g.h2; g.make(m); const f = new Game(g.fen()); if (f.h1 !== g.h1 || f.h2 !== g.h2) hashOk = false; if (d) walk(g, d - 1); g.undo(); if (g.h1 !== a || g.h2 !== b) hashOk = false; } })(hg, 1);
+  check('position fingerprints', hashOk);
+
+  for (const c of Openings.COURSES) { const p = Openings.parse(c); check(`opening ${c.name}`, !p.errors.length, p.lines.length + ' lines ' + p.errors.join('; ')); }
+
+  const rows = window.PUZZLE_ROWS || [];
+  const broken = rows.filter(([fen, , , moves, mate]) => {
+    const g = new Game(fen), me = g.turn, before = material(g, me), line = moves.split(' ');
+    if (line.length % 2 === 0 || !line.every((u) => g.play(u))) return true;
+    return mate ? g.status() !== 'checkmate' || line.length !== mate * 2 - 1 : material(g, me) - before < 150;
+  });
+  check('generated puzzles', rows.length > 0 && !broken.length, `${rows.length} puzzles, ${broken.length} broken ${broken.slice(0, 2).join(' | ')}`);
+
+  const st = (fen) => new Game(fen).status();
+  check('stalemate', st('7k/5Q2/6K1/8/8/8/8/8 b - - 0 1') === 'stalemate');
+  check('checkmate', st('4R1k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1') === 'checkmate');
+  check('bare kings draw', st('4k3/8/8/8/8/8/8/4K3 w - - 0 1') === 'material');
+  const rep = new Game(); 'g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8'.split(' ').forEach((u) => rep.play(u));
+  check('threefold repetition', rep.status() === 'repetition');
+
+  // Stockfish: starts, finds a mate in 2, and every Stockfish bot answers with a legal move.
+  const sf = await Chess.ask('search', new Game('r6k/6pp/7N/8/2Q5/8/6PP/6K1 w - - 0 1'), { opts: { ms: 500 } });
+  check('Stockfish', Chess.fish === 'ready' && sf.engine === 'stockfish' && sf.move === 'c4g8' && sf.score > Chess.NEAR, Chess.fish + ' ' + sf.move + ' ' + sf.score);
+  for (const b of Chess.BOTS.filter((x) => x.elo !== undefined)) { const g = new Game(), r = await Chess.ask('choose', g, { bot: b.id }); check('bot ' + b.name, r.engine === 'stockfish' && g.find(r.move), r.move); }
+
+  sum.textContent = failed.length ? `${failed.length} failed, ${pass} passed` : `All ${pass} checks passed`;
+  window.RESULT = { pass, failed };
+}, 30);
+</script>
+</body>
+</html>

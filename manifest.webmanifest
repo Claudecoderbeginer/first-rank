@@ -1,0 +1,23 @@
+{
+  "id": "./",
+  "name": "First Rank: learn chess",
+  "short_name": "First Rank",
+  "description": "Chess lessons, an opening trainer, rated puzzles, and bots from beginner to strong.",
+  "lang": "en",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#e9efed",
+  "theme_color": "#144538",
+  "categories": ["games", "education"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Openings", "url": "./index.html#openings" },
+    { "name": "Puzzles", "url": "./index.html#puzzles" },
+    { "name": "Bots", "url": "./index.html#play" }
+  ]
+}
