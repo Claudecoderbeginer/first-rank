@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Opening line maker</title></head>
+<body style="font:15px/1.5 system-ui;margin:24px">
+<h1>Opening line maker</h1>
+<p>Stockfish completes every course and adds the replies an opponent can try. Saves by itself when finished.</p>
+<p id="info">Starting…</p>
+<pre id="out"></pre>
+<script>window.OPENING_LINES = {};</script>
+<script src="../engine.js"></script>
+<script src="../ai.js"></script>
+<script src="../courses.js"></script>
+<script src="../openings.js"></script>
+<script src="../stockfish/packed.js"></script>
+<script>
+const F = window.STOCKFISH_FILES;
+const sfUrl = URL.createObjectURL(new Blob([`{const d=Uint8Array.from(atob("${F.wasm}"),(c)=>c.charCodeAt(0));self.fetch=async()=>new Response(d,{headers:{"Content-Type":"application/wasm"}});}\n`, atob(F.js)], { type: 'text/javascript' }));
+const THINK = Number(new URLSearchParams(location.search).get('ms')) || 130; // ms per position
+const { Game, uci } = Chess;
+const bare = (s) => s.replace(/[+#]/g, '');
+
+async function engine() {
+  const w = new Worker(sfUrl); let cb = null, pv = 0;
+  w.onmessage = ({ data }) => { if (cb) cb(String(data)); };
+  const talk = (cmds, until, each) => new Promise((ok) => { cb = (l) => { if (each) each(l); if (l.startsWith(until)) { cb = null; ok(); } }; cmds.forEach((c) => w.postMessage(c)); });
+  await talk(['uci'], 'uciok'); await talk(['setoption name Hash value 16', 'isready'], 'readyok');
+  return {
+    // The best `n` moves as [{uci, cp}], cp for the side to move.
+    async top(g, n) {
+      const found = [];
+      await talk([...(pv === n ? [] : [`setoption name MultiPV value ${pv = n}`]), `position fen ${g.fen()}`, `go movetime ${THINK}`], 'bestmove', (l) => {
+        const m = / multipv (\d+) .*score (cp|mate) (-?\d+).* pv (\S+)/.exec(l);
+        if (m && !/bound/.test(l)) found[m[1] - 1] = { uci: m[4], cp: m[2] === 'cp' ? Number(m[3]) : Number(m[3]) > 0 ? 9000 : -9000 };
+      });
+      return found.filter(Boolean);
+    },
+    stop() { w.terminate(); },
+  };
+}
+
+async function build(c, sf) {
+  const side = c.side === 'w' ? 1 : -1, reply = new Map(), seen = new Map(), texts = new Set(), out = [], heap = [];
+  const stems = c.stems || c.lines;
+  const load = (moves) => { const g = new Game(); for (const u of moves) g.play(u); return g; };
+
+  async function mine(g) { // one fixed answer per position, so nothing contradicts itself
+    const k = g.key();
+    if (!reply.has(k)) {
+      const list = await sf.top(g, c.prefer ? 8 : 1);
+      let pick = list[0];
+      if (c.prefer) for (const p of c.prefer) { const x = list.find((y) => bare(g.san(g.find(y.uci))) === p); if (x && x.cp > list[0].cp - 40) { pick = x; break; } }
+      reply.set(k, pick.uci);
+    }
+    return reply.get(k);
+  }
+  async function theirs(g) { const k = g.key(); if (!seen.has(k)) seen.set(k, await sf.top(g, 6)); return seen.get(k); }
+  const number = (g) => `${g.full}${g.turn > 0 ? '.' : '...'}`;
+
+  // Plays on from `moves` to a natural stopping point and queues the opponent's other options.
+  async function finish(moves, base, tries, cost, idea, complete) {
+    const g = load(moves), first = moves.length, path = moves.slice();
+    const goal = Math.min(24, Math.max(15, first + 6));
+    let score = null;
+    if (!complete) while ((path.length < goal || g.turn === side) && g.status() === 'playing') {
+      let u;
+      if (g.turn === side) u = await mine(g);
+      else { const t = await theirs(g); u = t[0].uci; score = -t[0].cp; }
+      g.play(u); path.push(u);
+    }
+    if (score === null && g.status() === 'playing') { const t = await theirs(g); score = g.turn === side ? null : -t[0].cp; }
+    const text = g.log.join(' ');
+    if (texts.has(text)) return;
+    texts.add(text);
+    if (!complete) {
+      const end = g.status() === 'checkmate' ? 'It ends in checkmate.' : score === null ? '' : score > 250 ? 'You come out winning.' : score > 90 ? 'You come out clearly better.' : score > 25 ? 'You keep a small edge.' : score > -60 ? 'The game is about level.' : 'A fighting game.';
+      out.push([tries.length ? `${base}: ${tries.slice(-2).join(', ')}` : base, [idea, end].filter(Boolean).join(' '), text, base]);
+    }
+    // Other things the opponent can do along this line.
+    const h = load(path.slice(0, Math.max(c.from, tries.length ? first : 0)));
+    for (let i = h.log.length; i < Math.min(path.length, 18); i++) {
+      if (h.turn !== side) {
+        const list = await theirs(h);
+        for (const x of list) {
+          const san = h.san(h.find(x.uci)), loss = list[0].cp - x.cp;
+          if (x.uci === path[i] || loss > 170 || (i === c.from && (c.skip || []).includes(san))) continue;
+          heap.push({ moves: [...path.slice(0, i), x.uci], base, tries: [...tries, number(h) + san], cost: cost + loss * .7 + i * 11 + tries.length * 25, loss, say: number(h) + san });
+        }
+      }
+      h.play(path[i]);
+    }
+  }
+
+  // Hand-written moves come first and are never changed.
+  const parsed = stems.map(([name, idea, text]) => {
+    const g = new Game(), moves = [];
+    for (const s of text.replace(/\{[^}]*\}/g, ' ').trim().split(/\s+/)) {
+      const m = g.fromSan(s); if (!m) throw new Error(`${c.id}/${name}: ${s}`);
+      if (g.turn === side && !reply.has(g.key())) reply.set(g.key(), uci(m));
+      moves.push(uci(m)); g.play(m);
+    }
+    return { name, idea, moves };
+  });
+  for (const s of parsed) await finish(s.moves, s.name, [], 0, s.idea, !c.stems);
+  const want = c.target - (c.stems ? 0 : c.lines.length), done = new Set(parsed.map((s) => load(s.moves).key()));
+  while (heap.length && out.length < want) {
+    let b = 0; for (let i = 1; i < heap.length; i++) if (heap[i].cost < heap[b].cost) b = i;
+    const x = heap.splice(b, 1)[0], k = load(x.moves).key();
+    if (done.has(k)) continue;
+    done.add(k);
+    const idea = x.loss > 120 ? `${x.say} is a mistake. Punish it.` : x.loss > 50 ? `${x.say} is a weaker reply.` : `${x.say} is a sound alternative.`;
+    await finish(x.moves, x.base, x.tries, x.cost, idea);
+  }
+  return out;
+}
+
+(async () => {
+  const only = new URLSearchParams(location.search).get('only');
+  const all = [...Openings.COURSES, ...window.EXTRA_COURSES.filter((x) => !Openings.COURSES.includes(x))];
+  const jobs = all.map((c) => (window.EXTEND[c.id] ? Object.assign({}, c, window.EXTEND[c.id]) : c)).filter((c) => !only || only.split(',').includes(c.id)).sort((a, b) => b.target - a.target);
+  // Finished courses are kept in the browser, so an interrupted run carries on where it stopped. ?fresh starts over.
+  const KEEP = `made-${THINK}-`;
+  if (new URLSearchParams(location.search).has('fresh')) Object.keys(localStorage).filter((k) => k.startsWith(KEEP)).forEach((k) => localStorage.removeItem(k));
+  const total = jobs.length, result = {}, errors = []; let count = 0;
+  window.state = { result, errors, done: false, total };
+  const show = () => { info.textContent = `${Object.keys(result).length} of ${total} courses, ${count} lines. ${errors.join(' | ')}`; };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(4, navigator.hardwareConcurrency - 1)) }, async () => {
+    const sf = await engine();
+    for (let c = jobs.shift(); c; c = jobs.shift()) {
+      try { const old = localStorage.getItem(KEEP + c.id); result[c.id] = old ? JSON.parse(old) : await build(c, sf); if (!old) localStorage.setItem(KEEP + c.id, JSON.stringify(result[c.id])); count += result[c.id].length; } catch (e) { errors.push(`${c.id}: ${e.message}`); }
+      show();
+    }
+    sf.stop();
+  }));
+  if (!only && !errors.length) { const r = await fetch('/save-openings', { method: 'POST', body: JSON.stringify(result) }); info.textContent += r.status === 204 ? ' Saved.' : ' Could not save.'; }
+  state.done = true;
+})();
+</script>
+</body>
+</html>

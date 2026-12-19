@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Puzzle maker</title></head>
+<body style="font:15px/1.5 system-ui;margin:24px">
+<h1>Puzzle maker</h1>
+<p id="info">Working…</p>
+<button id="save">Save now</button>
+<script src="../engine.js"></script>
+<script src="../ai.js"></script>
+<script>
+// Runs inside each worker: play noisy games and look for positions with one clear solution.
+function maker(self) {
+  const { Game, VALUE, NEAR, uci, sqName, search, matesIn, keepsMate, KNIGHT, KING, RAY_D, RAY_O } = self.Chess;
+  const val = (p) => VALUE[Math.abs(p)] || 0;
+  const material = (g, side) => g.board.reduce((s, p) => s + (p ? Math.sign(p) * side * val(p) : 0), 0);
+  const gauss = () => Math.random() + Math.random() + Math.random() + Math.random() - 2;
+  const after = (g, m, fn) => { g.make(m); const r = fn(); g.undo(); return r; };
+
+  function attacks(b, s) {
+    const t = Math.abs(b[s]), out = [];
+    if (t === 2) return KNIGHT[s].slice();
+    if (t === 6) return KING[s].slice();
+    if (t === 1) { const r = (s >> 3) - Math.sign(b[s]), c = s & 7; return [c > 0 ? r * 8 + c - 1 : -1, c < 7 ? r * 8 + c + 1 : -1].filter((x) => x >= 0 && x < 64); }
+    for (const ray of [...(t !== 4 ? RAY_D[s] : []), ...(t !== 3 ? RAY_O[s] : [])]) for (const x of ray) { out.push(x); if (b[x]) break; }
+    return out;
+  }
+  // Names the idea behind the first move.
+  function themeOf(fen, line) {
+    const g = new Game(fen), m = g.find(line[0]), us = g.turn;
+    if (m.promo) return 'Promotion';
+    const loose = m.captured && !after(g, m, () => g.attacked(m.to, -us));
+    if (loose && line.length === 1) return 'Hanging piece';
+    g.make(m);
+    const b = g.board, check = g.inCheck();
+    const king = b.indexOf(-us * 6);
+    if (check && !attacks(b, m.to).includes(king)) return 'Discovered attack';
+    const reply = line[1] && g.find(line[1]);
+    if (reply && reply.to === m.to && val(m.piece) > val(m.captured) + 50) return 'Sacrifice';
+    const hit = attacks(b, m.to).filter((x) => b[x] * us < 0 && (Math.abs(b[x]) === 6 || val(b[x]) > val(m.piece) || (Math.abs(b[x]) > 1 && !g.attacked(x, -us))));
+    if (hit.length >= 2) return 'Fork';
+    if ([3, 4, 5].includes(Math.abs(b[m.to]))) {
+      const t = Math.abs(b[m.to]);
+      for (const ray of [...(t !== 4 ? RAY_D[m.to] : []), ...(t !== 3 ? RAY_O[m.to] : [])]) {
+        const seen = ray.filter((x) => b[x]);
+        if (seen.length > 1 && b[seen[0]] * us < 0 && b[seen[1]] * us < 0 && Math.abs(b[seen[0]]) > 1 && Math.abs(b[seen[1]]) > 1) {
+          const front = Math.abs(b[seen[0]]) === 6 ? 2000 : val(b[seen[0]]), back = Math.abs(b[seen[1]]) === 6 ? 2000 : val(b[seen[1]]);
+          if (front !== back) return front > back ? 'Skewer' : 'Pin';
+        }
+      }
+    }
+    if (loose) return 'Hanging piece';
+    return 'Win material';
+  }
+  function rate(fen, line, mate, theme) {
+    const g = new Game(fen), m = g.find(line[0]);
+    const choices = g.moves().length;
+    let r = mate ? [0, 620, 1150, 1700][mate] : 600 + (line.length - 1) * 190;
+    r += { 'Hanging piece': -120, Fork: 60, Skewer: 90, Pin: 130, 'Discovered attack': 160, Sacrifice: 260, Promotion: 30 }[theme] || 60;
+    if (!/[+#]/.test(g.san(m))) r += 130;
+    if (!m.captured) r += 60;
+    return Math.round((r + Math.min(choices, 45) * 4) / 10) * 10;
+  }
+
+  function mateAt(g) {
+    const solve = (n) => g.moves().filter((m) => after(g, m, () => keepsMate(g, n - 1)));
+    for (const n of [1, 2]) {
+      const won = solve(n);
+      if (won.length > 1) return null;
+      if (won.length === 1) return { n, first: won[0] };
+    }
+    return null;
+  }
+  // The longest defence, so the solver sees the whole idea.
+  function defend(g, n) {
+    const r = g.moves();
+    return r.find((m) => after(g, m, () => !matesIn(g, n - 1))) || r[0];
+  }
+
+  // A forced win of material where every solver move is clearly the only good one.
+  function winAt(fen) {
+    const g = new Game(fen), us = g.turn, start = material(g, us), line = [];
+    for (let k = 0; k < 4; k++) {
+      const r = search(g, { depth: k ? 5 : 6, ms: 2500, all: true });
+      if (!r.move || r.depth < 5 || r.score > NEAR || r.score < 130) break;
+      const gap = r.scored[1] ? r.score - r.scored[1].score : 999;
+      if (gap < 170) break;
+      line.push(uci(r.move)); g.play(r.move);
+      const gain = material(g, us) - start;
+      if (!g.moves().length) break;
+      const reply = search(g, { depth: 4, ms: 1200 });
+      // Finished when the gain is real: the best reply does not win it back.
+      const held = after(g, reply.move, () => material(g, us)) - start;
+      const back = -search(g, { depth: 4, ms: 1200 }).score;
+      if (gain >= 200 && held >= 200 && back > 130) return line;
+      line.push(uci(reply.move)); g.play(reply.move);
+    }
+    return null;
+  }
+
+  function game() {
+    const g = new Game(), n1 = 40 + Math.random() * 130, n2 = 40 + Math.random() * 130;
+    let found = 0;
+    for (let ply = 0; ply < 110 && g.status() === 'playing'; ply++) {
+      const r = search(g, { depth: 2, ms: 250, all: true });
+      if (ply > 8 && found < 3) {
+        const fen = g.fen();
+        let hit = null;
+        const mate = g.board.filter(Boolean).length < 29 && r.score > 250 ? mateAt(g) : null;
+        if (mate) {
+          const line = [uci(mate.first)];
+          if (mate.n === 2) {
+            const h = new Game(fen); h.play(line[0]);
+            const d = defend(h, 1); line.push(uci(d)); h.play(d);
+            line.push(uci(h.moves().find((m) => h.san(m).endsWith('#'))));
+          }
+          hit = [fen, 'Mate in ' + mate.n, 0, line.join(' '), mate.n];
+        } else if (r.scored[1] && r.score > 130 && r.score < NEAR && r.score - r.scored[1].score > 110) {
+          const line = winAt(fen);
+          if (line) hit = [fen, themeOf(fen, line), 0, line.join(' '), 0];
+        }
+        if (hit) { hit[2] = rate(fen, hit[3].split(' '), hit[4], hit[1]); found++; self.postMessage(hit); }
+      }
+      const noise = g.turn > 0 ? n1 : n2;
+      const pick = r.scored.map((x) => [x.score + gauss() * noise, x.move]).sort((a, b) => b[0] - a[0])[0][1];
+      g.play(pick);
+    }
+  }
+  for (;;) { try { game(); } catch (e) { self.postMessage('error ' + e.message + e.stack); } }
+}
+
+const rows = [], seen = new Set(), errors = [];
+const caps = { 'Mate in 1': 130, 'Hanging piece': 70 }; // keep the easy, common ones from taking over
+const count = (t) => rows.filter((r) => r[1] === t).length;
+const src = `self.manual = true; ${Chess.workerSource}\n(${maker})(self);`;
+const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+const workers = Array.from({ length: Math.max(2, Math.min(10, navigator.hardwareConcurrency - 2)) }, () => {
+  const w = new Worker(url);
+  w.onmessage = ({ data }) => {
+    if (typeof data === 'string') { errors.push(data); return; }
+    const key = data[0].split(' ')[0];
+    if (seen.has(key) || count(data[1]) >= (caps[data[1]] || 200)) return;
+    seen.add(key); rows.push(data); show();
+  };
+  return w;
+});
+function show() {
+  const by = {};
+  rows.forEach((r) => { by[r[1]] = (by[r[1]] || 0) + 1; });
+  info.textContent = `${rows.length} puzzles from ${workers.length} workers: ${JSON.stringify(by)} ${errors.slice(0, 2).join(' ')}`;
+}
+async function saveNow() {
+  const r = await fetch('/save', { method: 'POST', body: JSON.stringify(rows.slice().sort((a, b) => a[2] - b[2])) });
+  return r.status;
+}
+save.onclick = async () => { save.textContent = (await saveNow()) === 204 ? 'Saved' : 'Could not save'; };
+const stop = () => workers.forEach((w) => w.terminate());
+</script>
+</body>
+</html>

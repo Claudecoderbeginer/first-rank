@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Opening line checker</title></head>
+<body style="font:15px/1.5 system-ui;margin:24px">
+<h1>Opening line checker</h1>
+<p>Checks that every line is legal, not repeated and never contradicts itself, then asks Stockfish who is better at the end of each one.</p>
+<p id="info">Starting…</p>
+<pre id="out"></pre>
+<script src="../engine.js"></script>
+<script src="../ai.js"></script>
+<script src="../courses.js"></script>
+<script src="../opening-lines.js"></script>
+<script src="../openings.js"></script>
+<script src="../stockfish/packed.js"></script>
+<script>
+const F = window.STOCKFISH_FILES, THINK = Number(new URLSearchParams(location.search).get('ms')) || 90;
+const sfUrl = URL.createObjectURL(new Blob([`{const d=Uint8Array.from(atob("${F.wasm}"),(c)=>c.charCodeAt(0));self.fetch=async()=>new Response(d,{headers:{"Content-Type":"application/wasm"}});}\n`, atob(F.js)], { type: 'text/javascript' }));
+function engine() {
+  const w = new Worker(sfUrl); let cb = null;
+  w.onmessage = ({ data }) => { if (cb) cb(String(data)); };
+  const talk = (cmds, until, each) => new Promise((ok) => { cb = (l) => { if (each) each(l); if (l.startsWith(until)) { cb = null; ok(); } }; cmds.forEach((c) => w.postMessage(c)); });
+  return {
+    start: async () => { await talk(['uci'], 'uciok'); await talk(['setoption name Hash value 16', 'isready'], 'readyok'); },
+    score: async (g) => { let s = 0; await talk([`position fen ${g.fen()}`, `go movetime ${THINK}`], 'bestmove', (l) => { const m = /score (cp|mate) (-?\d+)/.exec(l); if (m) s = m[1] === 'cp' ? Number(m[2]) : Number(m[2]) > 0 ? 9000 : -9000; }); return s; },
+    stop: () => w.terminate(),
+  };
+}
+(async () => {
+  const state = window.state = { illegal: [], repeated: [], clash: [], worse: [], lines: 0, courses: 0, counts: {}, ends: 0, done: false }, ends = [];
+  for (const c of Openings.COURSES) {
+    const p = Openings.parse(c), side = c.side === 'w' ? 1 : -1, seen = new Set(), answer = new Map(), made = new Set((window.OPENING_LINES[c.id] || []).map((r) => r[2]));
+    state.courses++; state.lines += p.lines.length; state.counts[c.id] = p.lines.length; state.illegal.push(...p.errors);
+    for (const l of p.lines) {
+      const t = l.ucis.join(' '), g = new Chess.Game(), mine = made.has(c.lines[l.n][2]);
+      if (seen.has(t)) state.repeated.push(`${c.id}/${l.n}`); seen.add(t);
+      for (const u of l.ucis) {
+        // Hand-written lines may show two good moves. Generated ones must always give the same answer.
+        if (mine && g.turn === side) { const k = g.key(); if (!answer.has(k)) answer.set(k, u); else if (answer.get(k) !== u) state.clash.push(`${c.id}/${l.n} ${u} or ${answer.get(k)}`); }
+        g.play(u);
+      }
+      if (g.status() === 'playing') ends.push({ id: `${c.id}/${l.n}`, name: l.name, idea: l.idea, g, side, moves: l.sans.join(' ') });
+    }
+  }
+  state.ends = ends.length; let at = 0;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    const sf = engine(); await sf.start();
+    while (at < ends.length) {
+      const e = ends[at++], s = (await sf.score(e.g)) * e.g.turn * e.side;
+      if (s < -60) state.worse.push({ id: e.id, s, name: e.name, idea: e.idea, moves: e.moves });
+      if (at % 50 === 0) info.textContent = `${at} of ${ends.length}`;
+    }
+    sf.stop();
+  }));
+  state.worse.sort((a, b) => a.s - b.s); state.done = true;
+  info.textContent = `${state.lines} lines: ${state.illegal.length} illegal, ${state.repeated.length} repeated, ${state.clash.length} contradictions, ${state.worse.length} where you end up worse.`;
+  out.textContent = [...state.illegal, ...state.repeated, ...state.clash, ...state.worse.map((w) => `${w.s} ${w.id} ${w.name}: ${w.moves}`)].join('\n');
+})();
+</script>
+</body>
+</html>

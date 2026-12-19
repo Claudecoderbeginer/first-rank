@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Opening line repair</title></head>
+<body style="font:15px/1.5 system-ui;margin:24px">
+<h1>Opening line repair</h1>
+<p>Run after make_openings.html. Finds lines that end badly, looks again at each of your moves with more time, and replaces the one that went wrong. Saves by itself.</p>
+<p id="info">Starting…</p>
+<pre id="out"></pre>
+<script src="../engine.js"></script>
+<script src="../ai.js"></script>
+<script src="../courses.js"></script>
+<script src="../opening-lines.js"></script>
+<script src="../openings.js"></script>
+<script src="../stockfish/packed.js"></script>
+<script>
+const F = window.STOCKFISH_FILES, QUICK = 90, DEEP = 500, BAD = -80, LOSS = 45;
+const { Game, uci } = Chess;
+const sfUrl = URL.createObjectURL(new Blob([`{const d=Uint8Array.from(atob("${F.wasm}"),(c)=>c.charCodeAt(0));self.fetch=async()=>new Response(d,{headers:{"Content-Type":"application/wasm"}});}\n`, atob(F.js)], { type: 'text/javascript' }));
+async function engine() {
+  const w = new Worker(sfUrl); let cb = null;
+  w.onmessage = ({ data }) => { if (cb) cb(String(data)); };
+  const talk = (cmds, until, each) => new Promise((ok) => { cb = (l) => { if (each) each(l); if (l.startsWith(until)) { cb = null; ok(l); } }; cmds.forEach((c) => w.postMessage(c)); });
+  await talk(['uci'], 'uciok'); await talk(['setoption name Hash value 16', 'isready'], 'readyok');
+  return async (g, ms) => { let cp = 0; const l = await talk([`position fen ${g.fen()}`, `go movetime ${ms}`], 'bestmove', (x) => { const m = /score (cp|mate) (-?\d+)/.exec(x); if (m && !/bound/.test(x)) cp = m[1] === 'cp' ? Number(m[2]) : Number(m[2]) > 0 ? 9000 : -9000; }); return { uci: l.split(' ')[1], cp }; };
+}
+const movesOf = (text) => { const g = new Game(), out = []; for (const s of text.replace(/\{[^}]*\}/g, ' ').trim().split(/\s+/)) { const m = g.fromSan(s); if (!m) throw new Error(s + ' in ' + text); out.push(uci(m)); g.play(m); } return out; };
+const load = (us) => { const g = new Game(); us.forEach((u) => g.play(u)); return g; };
+const ENDS = / ?(It ends in checkmate\.|You come out winning\.|You come out clearly better\.|You keep a small edge\.|The game is about level\.|A fighting game\.|The other side is a little better here, so play with care\.)$/;
+const label = (s) => (s === null ? 'It ends in checkmate.' : s > 250 ? 'You come out winning.' : s > 90 ? 'You come out clearly better.' : s > 25 ? 'You keep a small edge.' : s > -60 ? 'The game is about level.' : 'The other side is a little better here, so play with care.');
+
+(async () => {
+  const state = window.state = { fixes: [], left: [], dropped: 0, changed: 0, errors: [], done: false }, result = {};
+  const sfs = await Promise.all([1, 2, 3, 4].map(engine));
+  const queue = Openings.COURSES.filter((c) => OPENING_LINES[c.id]); let count = 0; const total = queue.length;
+
+  async function repair(c, sf) {
+    const side = c.side === 'w' ? 1 : -1, hand = new Set(), made = OPENING_LINES[c.id];
+    for (const s of c.stems || c.lines.slice(0, c.lines.length - made.length)) { const g = new Game(); for (const u of movesOf(s[2])) { if (g.turn === side) hand.add(g.key()); g.play(u); } }
+    let rows = made.map(([name, idea, text, base], i) => ({ name, idea, base, us: movesOf(text), stem: !!c.stems && i < c.stems.length, s: undefined }));
+    const score = async (r, ms) => { const g = load(r.us); if (g.status() === 'checkmate') return null; if (g.status() !== 'playing') return 0; return (await sf(g, ms)).cp * g.turn * side; };
+    const judged = new Map();
+
+    for (let round = 0; round < 5; round++) {
+      const swap = new Map();
+      for (const r of rows) {
+        if (r.s === undefined) r.s = await score(r, QUICK);
+        if (r.s === null || r.s >= BAD || r.ok) continue;
+        r.s = await score(r, DEEP);
+        if (r.s === null || r.s >= BAD) continue;
+        // Find the first of your moves that a longer look rejects.
+        const g = new Game(); let found = false;
+        for (const u of r.us) {
+          const k = g.key();
+          if (g.turn === side && !hand.has(k)) {
+            if (swap.has(k)) { found = swap.get(k) !== u; if (found) break; }
+            else {
+              const id = k + u;
+              if (!judged.has(id)) { const best = await sf(g, DEEP), h = load(r.us.slice(0, g.log.length)); h.play(u); const after = h.status() === 'playing' ? -(await sf(h, DEEP)).cp : 9000; judged.set(id, best.uci !== u && best.cp - after > LOSS ? { to: best.uci, loss: best.cp - after } : null); }
+              const j = judged.get(id);
+              if (j) { swap.set(k, j.to); state.fixes.push(`${c.id}: ${r.name}: ${g.san(g.find(u))} -> ${g.san(g.find(j.to))} (${j.loss})`); found = true; break; }
+            }
+          }
+          g.play(u);
+        }
+        if (!found) r.ok = true; // the opening itself is a little worse here
+      }
+      if (!swap.size) break;
+      // Use the better move everywhere in this course, then play on.
+      const answers = new Map(swap), texts = new Set(), next = [];
+      const cutAt = (r) => { const g = new Game(); for (let i = 0; i < r.us.length; i++) { if (g.turn === side && swap.has(g.key()) && swap.get(g.key()) !== r.us[i]) return i; g.play(r.us[i]); } return -1; };
+      for (const r of rows) { r.cut = cutAt(r); const g = new Game(); r.us.forEach((u, i) => { if (g.turn === side && (r.cut < 0 || i < r.cut) && !answers.has(g.key())) answers.set(g.key(), u); g.play(u); }); }
+      for (const r of rows) {
+        if (r.cut >= 0) {
+          // A line about an opponent's move that can no longer happen is dropped.
+          const tag = /(\d+)(\.+)(\S+)$/.exec(r.name), at = tag ? (Number(tag[1]) - 1) * 2 + (tag[2].length > 1 ? 1 : 0) : -1;
+          if (tag && at >= r.cut) { state.dropped++; continue; }
+          const g = load(r.us.slice(0, r.cut)), us = r.us.slice(0, r.cut), goal = r.us.length;
+          while ((us.length < goal || g.turn === side) && g.status() === 'playing') {
+            let u = g.turn === side ? answers.get(g.key()) : null;
+            if (!u) { u = (await sf(g, 250)).uci; if (g.turn === side) answers.set(g.key(), u); }
+            g.play(u); us.push(u);
+          }
+          r.us = us; r.s = undefined; r.ok = false; state.changed++;
+        }
+        const t = r.us.join(' ');
+        if (texts.has(t)) { state.dropped++; continue; }
+        texts.add(t); next.push(r);
+      }
+      rows = next;
+    }
+    for (const r of rows) {
+      if (r.s === undefined) r.s = await score(r, QUICK);
+      if (r.s !== null && r.s < -100) state.left.push(`${r.s} ${c.id}: ${r.name}: ${load(r.us).log.join(' ')}`);
+    }
+    return rows.map((r) => [r.name, [r.idea.replace(ENDS, ''), label(r.s)].filter(Boolean).join(' '), load(r.us).log.join(' '), r.base]);
+  }
+
+  await Promise.all(sfs.map(async (sf) => {
+    for (let c = queue.shift(); c; c = queue.shift()) {
+      try { result[c.id] = await repair(c, sf); } catch (e) { state.errors.push(`${c.id}: ${e.message}`); }
+      info.textContent = `${++count} of ${total} courses, ${state.fixes.length} moves replaced, ${state.changed} lines replayed, ${state.dropped} dropped. ${state.errors.join(' | ')}`;
+    }
+  }));
+  out.textContent = [...state.fixes, '', 'Still a little worse:', ...state.left].join('\n');
+  state.lines = Object.values(result).reduce((n, r) => n + r.length, 0);
+  if (!state.errors.length) { const r = await fetch('/save-openings', { method: 'POST', body: JSON.stringify(result) }); state.saved = r.status === 204; info.textContent += state.saved ? ' Saved.' : ' Could not save.'; }
+  state.done = true;
+  info.textContent += ' Finished.';
+})();
+</script>
+</body>
+</html>
